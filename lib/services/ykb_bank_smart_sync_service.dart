@@ -1276,10 +1276,9 @@ class YkbBankSmartSyncService {
     Map<String, dynamic> root,
   ) {
     final entries = <Map<String, dynamic>>[];
-    final visited = <String>{};
-    void visit(Map<String, dynamic> node) {
+    void visit(Map<String, dynamic> node, int depth) {
+      if (depth > 16) return;
       final id = node['identity_id']?.toString() ?? '';
-      if (id.isNotEmpty && !visited.add(id)) return;
       final children = _asList(
         node['children'],
       ).where((e) => (e['identity_id']?.toString() ?? '0') != '0').toList();
@@ -1292,11 +1291,11 @@ class YkbBankSmartSyncService {
         return;
       }
       for (final child in children) {
-        visit(child);
+        visit(child, depth + 1);
       }
     }
 
-    visit(root);
+    visit(root, 0);
     return entries;
   }
 
