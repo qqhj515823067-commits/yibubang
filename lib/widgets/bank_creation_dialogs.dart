@@ -90,7 +90,11 @@ Future<BankCreationErrorAction> showBankCreationIssue(
                       : '${issue.code == null || issue.code!.isEmpty ? '' : '错误 ${issue.code}：'}${issue.message}',
                 ),
                 const SizedBox(height: 12),
-                const Text('忽略后将跳过此条目；忽略全部对本次创建的所有题库生效。'),
+                Text(
+                  issue.canKeepPartial
+                      ? '可选择「保留已拉取」将该章实际拿到的题目写入题库；选择「忽略」则跳过此章。'
+                      : '忽略后将跳过此条目；忽略全部对本次创建的所有题库生效。',
+                ),
               ],
             ),
           ),
@@ -105,11 +109,28 @@ Future<BankCreationErrorAction> showBankCreationIssue(
                   Navigator.pop(ctx, BankCreationErrorAction.ignoreAll),
               child: const Text('忽略全部'),
             ),
-            FilledButton(
-              onPressed: () =>
-                  Navigator.pop(ctx, BankCreationErrorAction.ignore),
-              child: const Text('忽略'),
-            ),
+            if (issue.canKeepPartial) ...[
+              TextButton(
+                onPressed: () =>
+                    Navigator.pop(ctx, BankCreationErrorAction.ignore),
+                child: const Text('忽略'),
+              ),
+              TextButton(
+                onPressed: () =>
+                    Navigator.pop(ctx, BankCreationErrorAction.keepAllPartial),
+                child: const Text('全部保留'),
+              ),
+              FilledButton(
+                onPressed: () =>
+                    Navigator.pop(ctx, BankCreationErrorAction.keepPartial),
+                child: const Text('保留已拉取'),
+              ),
+            ] else
+              FilledButton(
+                onPressed: () =>
+                    Navigator.pop(ctx, BankCreationErrorAction.ignore),
+                child: const Text('忽略'),
+              ),
           ],
         ),
       ),

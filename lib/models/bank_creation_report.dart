@@ -9,7 +9,13 @@ String bankCreationErrorMessage(Object error) {
   return error.toString();
 }
 
-enum BankCreationErrorAction { ignore, ignoreAll, terminate }
+enum BankCreationErrorAction {
+  ignore,
+  ignoreAll,
+  keepPartial,
+  keepAllPartial,
+  terminate,
+}
 
 typedef BankCreationErrorHandler =
     Future<BankCreationErrorAction> Function(BankCreationIssue issue);
@@ -21,9 +27,11 @@ class BankCreationIssue {
     required this.item,
     required this.message,
     this.code,
+    this.canKeepPartial = false,
   });
   final String bankName, stage, item, message;
   final String? code;
+  final bool canKeepPartial;
 }
 
 class BankCreationSuccess {
@@ -45,26 +53,45 @@ class BankCreationReport {
   final savedBanks = <QuestionBank>[];
   final questionCounts = <String, int>{};
   bool ignoreAllErrors = false;
+  bool keepAllPartialErrors = false;
 
   int get savedQuestionCount => savedBanks.fold(
     0,
     (count, bank) => count + (questionCounts[bank.bankId] ?? 0),
   );
 
-  Future<void> handle(
+  Future<BankCreationErrorAction> handle(
     BankCreationIssue issue,
     Object error,
     BankCreationErrorHandler? onError,
   ) async {
-    failures.add(issue);
     // Noninteractive callers (smart sync / full rebuild) remain strict.
-    if (onError == null) throw error;
-    if (ignoreAllErrors) return;
+    if (onError == null) {
+      failures.add(issue);
+      throw error;
+    }
+    if (issue.canKeepPartial && keepAllPartialErrors) {
+      return BankCreationErrorAction.keepPartial;
+    }
+    if (ignoreAllErrors) {
+      failures.add(issue);
+      return BankCreationErrorAction.ignore;
+    }
     final action = await onError(issue);
     if (action == BankCreationErrorAction.terminate) {
+      failures.add(issue);
       throw BankCreationTerminated();
     }
+    if (action == BankCreationErrorAction.keepPartial) {
+      return BankCreationErrorAction.keepPartial;
+    }
+    if (action == BankCreationErrorAction.keepAllPartial) {
+      keepAllPartialErrors = true;
+      return BankCreationErrorAction.keepAllPartial;
+    }
+    failures.add(issue);
     if (action == BankCreationErrorAction.ignoreAll) ignoreAllErrors = true;
+    return action;
   }
 }
 

@@ -15,12 +15,16 @@ class BankIdentityTree extends StatefulWidget {
     required this.onChanged,
     this.enabled = true,
     this.header,
+    this.filterBadges = const <String, String>{},
+    this.onPickChapters,
   });
   final List<BankIdentityNode> nodes;
   final Set<String> selected;
   final ValueChanged<Set<String>> onChanged;
   final bool enabled;
   final Widget? header;
+  final Map<String, String> filterBadges;
+  final ValueChanged<BankIdentityNode>? onPickChapters;
   @override
   State<BankIdentityTree> createState() => _BankIdentityTreeState();
 }
@@ -128,6 +132,50 @@ class _BankIdentityTreeState extends State<BankIdentityTree> {
                   ),
                 ),
               ),
+              if (widget.filterBadges[node.id] case final badge?)
+                Padding(
+                  padding: const EdgeInsets.only(right: 4),
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(12),
+                    onTap: widget.enabled && widget.onPickChapters != null
+                        ? () => widget.onPickChapters!(node)
+                        : null,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.primaryContainer,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Text(
+                        badge,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onPrimaryContainer,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              if (widget.onPickChapters != null &&
+                  (node.children.isNotEmpty ||
+                      (node.data['category'] ?? 'chapter').toString() ==
+                          'chapter'))
+                IconButton(
+                  key: ValueKey('bank-identity-filter-${node.id}'),
+                  tooltip: '筛选${node.name}的学科与章节',
+                  icon: Icon(
+                    Icons.tune_rounded,
+                    size: 20,
+                    color: widget.filterBadges.containsKey(node.id)
+                        ? theme.colorScheme.primary
+                        : null,
+                  ),
+                  onPressed: widget.enabled
+                      ? () => widget.onPickChapters!(node)
+                      : null,
+                ),
               if (node.children.isNotEmpty)
                 IconButton(
                   key: ValueKey('bank-identity-expand-${node.id}'),

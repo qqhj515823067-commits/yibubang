@@ -14,10 +14,9 @@ import 'package:sqflite/sqflite.dart';
 import '../common/request.dart';
 import '../db/database_helper.dart';
 import '../db/question_bank_manager.dart';
+import '../models/bank_catalog_selection.dart';
 import '../models/question_bank.dart';
 import '../models/bank_progress.dart';
-import 'bank_creation_service.dart';
-import 'question_bank_file_service.dart';
 import 'sync_debug_log.dart';
 import '../repositories/question_bank_repository.dart';
 import 'ykb_bank_sync_service.dart';
@@ -101,6 +100,7 @@ class YkbBankSmartSyncService {
   static const int _pendingTtlMs = 24 * 60 * 60 * 1000;
   static const int _defaultMaxChapters = 12;
   static const int _maxRequestsPerRun = 28;
+  static const int _manualMaxRequestsPerRun = 60;
   static const int _minRequestGapMs = 1200;
   static const int _maxRequestGapMs = 3200;
 
@@ -110,8 +110,27 @@ class YkbBankSmartSyncService {
   static String _subjectPreference(String bankId) =>
       'smart_bank_subject_$bankId';
 
-  String? subjectScope(SharedPreferences prefs, String bankId) =>
-      prefs.getString(_subjectPreference(bankId));
+  static String _scopePreference(String bankId) => 'smart_bank_scope_$bankId';
+
+  String? subjectScope(SharedPreferences prefs, String bankId) {
+    final scoped = SmartSyncScope.tryParse(
+      prefs.getString(_scopePreference(bankId)),
+    );
+    if (scoped != null) return scoped.singleSubjectId;
+    return prefs.getString(_subjectPreference(bankId));
+  }
+
+  SmartSyncScope syncScope(SharedPreferences prefs, String bankId) {
+    final scoped = SmartSyncScope.tryParse(
+      prefs.getString(_scopePreference(bankId)),
+    );
+    if (scoped != null) return scoped;
+    final legacy = prefs.getString(_subjectPreference(bankId));
+    if (legacy != null && legacy.isNotEmpty) {
+      return SmartSyncScope(subjectIds: {legacy});
+    }
+    return SmartSyncScope.wholeBank;
+  }
 
   Future<void> setSubjectScope(
     SharedPreferences prefs,
@@ -119,40 +138,217 @@ class YkbBankSmartSyncService {
     String? subjectId,
   ) async {
     SyncCancellation.settingDisabled(keyEnabled);
+    await prefs.remove(_scopePreference(bankId));
     final key = _subjectPreference(bankId);
-    if (subjectId == null) {
+    if (subjectId == null || subjectId.isEmpty) {
       await prefs.remove(key);
     } else {
       await prefs.setString(key, subjectId);
     }
   }
 
+  Future<void> setSyncScope(
+    SharedPreferences prefs,
+    String bankId,
+    SmartSyncScope scope,
+  ) async {
+    SyncCancellation.settingDisabled(keyEnabled);
+    final scopeKey = _scopePreference(bankId);
+    final subjectKey = _subjectPreference(bankId);
+    if (scope.isWholeBank) {
+      await prefs.remove(scopeKey);
+      await prefs.remove(subjectKey);
+      return;
+    }
+    final single = scope.singleSubjectId;
+    if (single != null) {
+      await prefs.remove(scopeKey);
+      await prefs.setString(subjectKey, single);
+      return;
+    }
+    await prefs.remove(subjectKey);
+    await prefs.setString(scopeKey, scope.toJsonString());
+  }
+
   Future<List<({String id, String name})>> subjectOptions(
     QuestionBank bank,
   ) async {
-    if (QuestionBankDefaults.byId(bank.bankId) == null ||
-        await _usesCompleteTree(bank)) {
+    if (bank.bankId == 'legacy_combined' || bank.identityId.isEmpty) {
       return const [];
     }
     final db = await QuestionBankDatabaseManager().openBank(bank.bankId);
-    final rows = await db.rawQuery(
+    var rows = await db.rawQuery(
       'SELECT DISTINCT s.id, s.name FROM Subject s '
       'JOIN IdentitySubject i ON i.subject_id = s.id '
       'WHERE i.identity_id = ? ORDER BY s.name, s.id',
       [bank.identityId],
     );
+    if (rows.isEmpty) {
+      rows = await db.rawQuery(
+        'SELECT DISTINCT s.id, s.name FROM Subject s '
+        'JOIN IdentitySubject i ON i.subject_id = s.id '
+        'ORDER BY s.name, s.id',
+      );
+    }
     return [
       for (final row in rows)
         (id: row['id'].toString(), name: row['name'].toString()),
     ];
   }
 
-  Future<bool> _usesCompleteTree(QuestionBank bank) async {
-    if (bank.bankId.startsWith('custom_')) return true;
-    if (bank.bankId == 'legacy_combined') return false;
+  /// 读取当前题库本机已有的「学科 → 章节」目录树（用于离线即时展开选择）。
+  Future<List<BankCatalogSubject>> localCatalog(QuestionBank bank) async {
+    if (bank.bankId == 'legacy_combined' || bank.identityId.isEmpty) {
+      return const [];
+    }
     final db = await QuestionBankDatabaseManager().openBank(bank.bankId);
-    final rows = await db.query('BankMeta', limit: 1);
-    return rows.firstOrNull?['source'] == 'ykb-created';
+    var rows = await db.rawQuery(
+      'SELECT s.id AS subject_id, s.name AS subject_name, '
+      'c.id AS chapter_id, c.name AS chapter_name, '
+      'ic.total AS total, ic.identity_id AS identity_id '
+      'FROM IdentityChapter ic '
+      'JOIN Subject s ON s.id = ic.subject_id '
+      'JOIN Chapter c ON c.id = ic.chapter_id '
+      'WHERE ic.identity_id = ? '
+      'ORDER BY s.name, s.id, CAST(c.id AS INTEGER), c.id',
+      [bank.identityId],
+    );
+    if (rows.isEmpty) {
+      rows = await db.rawQuery(
+        'SELECT s.id AS subject_id, s.name AS subject_name, '
+        'c.id AS chapter_id, c.name AS chapter_name, '
+        'ic.total AS total, ic.identity_id AS identity_id '
+        'FROM IdentityChapter ic '
+        'JOIN Subject s ON s.id = ic.subject_id '
+        'JOIN Chapter c ON c.id = ic.chapter_id '
+        'ORDER BY s.name, s.id, CAST(c.id AS INTEGER), c.id',
+      );
+    }
+    final bySubject = <String, List<BankCatalogChapter>>{};
+    final subjectNames = <String, String>{};
+    final seenChapter = <String>{};
+    for (final row in rows) {
+      final sid = row['subject_id']?.toString() ?? '';
+      final cid = row['chapter_id']?.toString() ?? '';
+      if (sid.isEmpty || cid.isEmpty) continue;
+      if (!seenChapter.add('$sid|$cid')) continue;
+      final sname = row['subject_name']?.toString() ?? sid;
+      subjectNames[sid] = sname;
+      bySubject.putIfAbsent(sid, () => <BankCatalogChapter>[]).add(
+        BankCatalogChapter(
+          id: cid,
+          title: row['chapter_name']?.toString() ?? cid,
+          subjectId: sid,
+          subjectTitle: sname,
+          entryId: row['identity_id']?.toString() ?? '',
+          count: (row['total'] as num?)?.toInt(),
+          existsLocally: true,
+        ),
+      );
+    }
+    return [
+      for (final entry in bySubject.entries)
+        BankCatalogSubject(
+          id: entry.key,
+          title: subjectNames[entry.key] ?? entry.key,
+          chapters: entry.value,
+        ),
+    ];
+  }
+
+  /// 从医考帮拉取当前题库对应的远端完整「学科 → 章节」树，并标记本机缺失的章节，
+  /// 方便针对建库时跳过或远端新增的章节定向补拉。
+  Future<List<BankCatalogSubject>> fetchRemoteCatalog(QuestionBank bank) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!(prefs.getBool('loggedin') ?? false)) {
+      throw StateError('请先登录医考帮');
+    }
+    if (bank.identityId.isEmpty) {
+      throw StateError('当前题库缺少远端身份标识');
+    }
+    final identityResp = await basicReq('/allQuestion/question/subjectV2', {
+      'user_id': prefs.getString('user_id') ?? '',
+    }, method: 'GET').timeout(const Duration(seconds: 30));
+    if (identityResp['code']?.toString() != '200') {
+      throw StateError('身份目录拉取失败：${identityResp['code']}');
+    }
+    final identityNode = _findNode(_asList(identityResp['data']), bank.identityId);
+    if (identityNode == null) {
+      throw StateError('远端目录中找不到身份 ${bank.identityId}');
+    }
+    final entries = _collectIdentityEntries(identityNode);
+    if (entries.isEmpty) {
+      throw StateError('该题库没有可用的远端章节入口');
+    }
+    final bankDb = await QuestionBankDatabaseManager().openBank(bank.bankId);
+    final localChapters = await _loadLocalChapters(bankDb, bank.identityId);
+    final userDb = await UserDBHelper().database;
+    final chapterStates = await _loadChapterStates(userDb, bank.bankId);
+
+    final bySubject = <String, List<BankCatalogChapter>>{};
+    final subjectNames = <String, String>{};
+    final seenChapter = <String>{};
+    for (final entry in entries) {
+      final entryId = entry['identity_id'].toString();
+      final entryName = entry['title']?.toString() ?? entryId;
+      final chapterResp = await basicReq('/allquestion/question/chapter', {
+        'identity_id': entryId,
+        'category': 'chapter',
+        'type': 'all',
+        'module_type': (entry['module_type'] ?? '1').toString(),
+        'am_pm': (entry['am_pm'] ?? '').toString(),
+        'search_where': '[]',
+        'app_id': (entry['app_id'] ?? '40').toString(),
+      }).timeout(const Duration(seconds: 30));
+      if (chapterResp['code']?.toString() != '200') {
+        throw StateError('章节目录拉取失败：${chapterResp['code']}');
+      }
+      for (final subject in _asList(chapterResp['data'])) {
+        final sid = (subject['chapter_id'] ?? subject['id'] ?? '').toString();
+        if (sid.isEmpty) continue;
+        final stitle = subject['title']?.toString() ?? sid;
+        final remoteLeaves = <_RemoteChapter>[];
+        _collectLeaves(
+          subject,
+          entryId,
+          (entry['app_id'] ?? '40').toString(),
+          (entry['module_type'] ?? '1').toString(),
+          sid,
+          stitle,
+          remoteLeaves,
+        );
+        subjectNames[sid] = stitle;
+        final list = bySubject.putIfAbsent(sid, () => <BankCatalogChapter>[]);
+        for (final leaf in remoteLeaves) {
+          if (!seenChapter.add('$sid|${leaf.id}')) continue;
+          list.add(
+            BankCatalogChapter(
+              id: leaf.id,
+              title: leaf.title,
+              subjectId: sid,
+              subjectTitle: stitle,
+              entryId: entryId,
+              entryName: entryName,
+              count: leaf.count,
+              existsLocally: _chapterExistsLocally(
+                leaf,
+                localChapters,
+                chapterStates,
+              ),
+            ),
+          );
+        }
+      }
+    }
+    return [
+      for (final entry in bySubject.entries)
+        if (entry.value.isNotEmpty)
+          BankCatalogSubject(
+            id: entry.key,
+            title: subjectNames[entry.key] ?? entry.key,
+            chapters: entry.value,
+          ),
+    ];
   }
 
   @visibleForTesting
@@ -242,11 +438,11 @@ class YkbBankSmartSyncService {
     final prefs = await SharedPreferences.getInstance();
     final active = prefs.getString('activeBankId');
     final scopeBank = bank?.bankId ?? active ?? '';
-    final initialScope = subjectScope(prefs, scopeBank);
+    final initialScope = syncScope(prefs, scopeBank);
     final task = SyncCancellation(
       settings: manual ? {} : {keyEnabled},
       stillValid: () =>
-          subjectScope(prefs, scopeBank) == initialScope &&
+          syncScope(prefs, scopeBank) == initialScope &&
           (bank != null || prefs.getString('activeBankId') == active),
       automatic: !manual,
       owner: prefs.getString('user_id'),
@@ -346,17 +542,14 @@ class YkbBankSmartSyncService {
           permanentStop: true,
         );
       }
-      final subjectId = subjectScope(prefs, resolvedBank.bankId);
-      final completeTreeBank = await _usesCompleteTree(resolvedBank);
-      if (subjectId != null && completeTreeBank) {
+      if (resolvedBank.identityId.isEmpty) {
         return const YkbBankSmartSyncResult(
-          error: '当前题库来源只支持整库同步，请调整同步范围',
+          error: '当前题库缺少远端身份标识，无法增量同步',
           permanentStop: true,
         );
       }
-      final scopeKey = subjectId == null
-          ? null
-          : jsonEncode({'subject_id': subjectId});
+      final activeScope = syncScope(prefs, resolvedBank.bankId);
+      final scopeKey = activeScope.toScopeKey();
       final userDb = await UserDBHelper().database;
       await _ensureBankState(userDb, resolvedBank.bankId);
       var bankState = await _loadBankState(userDb, resolvedBank.bankId);
@@ -390,67 +583,10 @@ class YkbBankSmartSyncService {
           );
         }
       }
-      if (completeTreeBank) {
-        final creation = BankCreationService();
-        final nodes = await creation.identities();
-        final root = BankIdentityNode.find(nodes, resolvedBank.identityId);
-        if (root == null) throw StateError('远端身份不存在');
-        final directory = await Directory.systemTemp.createTemp(
-          'bank-refresh-',
-        );
-        try {
-          final file = await creation.build(
-            root: root,
-            bankId: resolvedBank.bankId,
-            name: resolvedBank.name,
-            version: QuestionBankFileService.nextVersion(resolvedBank.version),
-            directory: directory,
-            onProgress: onProgress,
-            pacing: SyncPacing(
-              jitterEnabled: prefs.getBool('sync_ykb_jitter_enabled') ?? false,
-              pacingEnabled: prefs.getBool('sync_ykb_pacing_enabled') ?? false,
-            ),
-          );
-          final added = await _addedBetween(resolvedBank.localPath, file.path);
-          Future<void> markChecked() =>
-              _saveBankState(userDb, resolvedBank.bankId, {
-                'last_sync_at': nowMs,
-                'last_success_at': nowMs,
-                'failure_count': 0,
-                'next_retry_at':
-                    nowMs + const Duration(hours: 6).inMilliseconds,
-                'last_error': null,
-              });
-          if (!await QuestionBankFileService.hasChanges(
-            resolvedBank.localPath,
-            file.path,
-          )) {
-            await markChecked();
-            onProgress?.call(
-              const BankProgress(stage: '题库内容已是最新', finished: true),
-            );
-            return YkbBankSmartSyncResult(elapsedMs: sw.elapsedMilliseconds);
-          }
-          onProgress?.call(const BankProgress(stage: '比较与合并题库'));
-          await QuestionBankRepository().importFile(
-            file.path,
-            onConflict: (_) async => BankImportMode.merge,
-          );
-          await markChecked();
-          onProgress?.call(const BankProgress(stage: '同步完成', finished: true));
-          return YkbBankSmartSyncResult(
-            installed: true,
-            elapsedMs: sw.elapsedMilliseconds,
-            addedQuestions: added,
-          );
-        } finally {
-          await directory.delete(recursive: true);
-        }
-      }
 
       staging = BankSyncStaging(
         resolvedBank,
-        jsonEncode({'owner': prefs.getString('user_id'), 'subject': subjectId}),
+        jsonEncode({'owner': prefs.getString('user_id'), 'scope': scopeKey}),
       );
       await staging.recover();
       if (staging.legacy) {
@@ -483,10 +619,10 @@ class YkbBankSmartSyncService {
         resolvedBank.identityId,
       );
       final localSubjects = await _loadLocalSubjects(bankDb);
-      final scope = localSubjects[subjectId];
-      if (subjectId != null && scope == null) {
-        return const YkbBankSmartSyncResult(error: '所选科目已不存在，请重新选择同步范围');
-      }
+      final singleSubjectId = activeScope.singleSubjectId;
+      final scope = singleSubjectId == null
+          ? null
+          : localSubjects[singleSubjectId];
       onProgress?.call(const BankProgress(stage: '检查远端章节目录'));
       var bankGeneratedAt = 0;
       try {
@@ -524,9 +660,12 @@ class YkbBankSmartSyncService {
           resolvedBank,
           prefs,
           localChapters,
+          localSubjects,
           chapterStates,
           bankGeneratedAt: bankGeneratedAt,
           scope: scope,
+          syncScope: activeScope,
+          manual: manual,
           stateDb: userDb,
           startIdentityIndex: savedCursor,
           lastIdentityId: lastIdentityId,
@@ -596,6 +735,9 @@ class YkbBankSmartSyncService {
       var fetchedQuestions = 0;
       final expectedQuestions = batch.fold<int>(0, (sum, c) => sum + c.count);
 
+      final requestBudget = manual
+          ? _manualMaxRequestsPerRun
+          : _maxRequestsPerRun;
       for (final rc in batch) {
         await SyncCancellation.checkpoint();
         onProgress?.call(
@@ -608,7 +750,7 @@ class YkbBankSmartSyncService {
             expectedQuestions: expectedQuestions,
           ),
         );
-        if (_requestsUsed >= _maxRequestsPerRun) {
+        if (_requestsUsed >= requestBudget) {
           remaining.insert(0, rc);
           continue;
         }
@@ -654,17 +796,28 @@ class YkbBankSmartSyncService {
         }
         final questions = fetchResult.questions!;
         fetchedQuestions += questions.length;
-        if (questions.length != rc.count) {
+        if (questions.isEmpty && rc.count > 0) {
           _recordDebug(
-            '${rc.title} · 题量不符（${questions.length}/${rc.count}），待重试',
-          );
-          // count 与列表不一致：宁可留到下一轮，不把半章数据写进题库。
-          debugPrint(
-            '[ykb-smart-sync] 章节 ${rc.id} 数量不一致: '
-            'list=${questions.length}, manifest=${rc.count}',
+            '${rc.title} · 返回空题列表（0/${rc.count}），待重试',
           );
           failed.add(rc);
           continue;
+        }
+        if (questions.length != rc.count) {
+          if (rc.count > 0 && questions.length < (rc.count * 0.5).floor()) {
+            _recordDebug(
+              '${rc.title} · 题量严重不足（${questions.length}/${rc.count}），待重试',
+            );
+            debugPrint(
+              '[ykb-smart-sync] 章节 ${rc.id} 数量严重不足: '
+              'list=${questions.length}, manifest=${rc.count}',
+            );
+            failed.add(rc);
+            continue;
+          }
+          _recordDebug(
+            '${rc.title} · 远端目录题量偏差（${questions.length}/${rc.count}），保留已拉取题目',
+          );
         }
         final remoteHash = await _chapterHashAsync(
           questions,
@@ -672,8 +825,14 @@ class YkbBankSmartSyncService {
           resolvedBank.identityId,
         );
         final oldState = chapterStates[rc.id];
+        final chapterScope = scope ??
+            (activeScope.isWholeBank
+                ? null
+                : _resolveLocalSubjectForRemote(rc, localSubjects));
         if (oldState != null &&
-            (scope == null || oldState['local_subject_id'] == scope.id) &&
+            (chapterScope == null ||
+                oldState['local_subject_id'] == chapterScope.id) &&
+            _chapterExistsLocally(rc, localChapters, chapterStates) &&
             (oldState['remote_hash']?.toString() ?? '') == remoteHash) {
           stateOnly.add(
             _chapterStateRow(
@@ -699,7 +858,7 @@ class YkbBankSmartSyncService {
           localSubjects,
           bankDb,
           resolvedBank.identityId,
-          scope: scope,
+          scope: chapterScope,
         );
         fetched.add(
           _FetchedChapter(
@@ -857,32 +1016,16 @@ class YkbBankSmartSyncService {
     return repository.find(await repository.activeBankId());
   }
 
-  Future<int> _addedBetween(String localPath, String incomingPath) async {
-    final db = await openDatabase(
-      localPath,
-      readOnly: true,
-      singleInstance: false,
-    );
-    try {
-      await db.execute('ATTACH DATABASE ? AS incoming', [incomingPath]);
-      return Sqflite.firstIntValue(
-            await db.rawQuery(
-              'SELECT COUNT(*) FROM incoming.Question r WHERE NOT EXISTS (SELECT 1 FROM Question l WHERE l.id = r.id)',
-            ),
-          ) ??
-          0;
-    } finally {
-      await db.close();
-    }
-  }
-
   Future<_Manifest> _fetchManifest(
     QuestionBank bank,
     SharedPreferences prefs,
     Map<String, _LocalChapter> localChapters,
+    Map<String, _LocalSubject> localSubjects,
     Map<String, Map<String, dynamic>> chapterStates, {
     required int bankGeneratedAt,
     _LocalSubject? scope,
+    SmartSyncScope syncScope = SmartSyncScope.wholeBank,
+    bool manual = false,
     required Database stateDb,
     int startIdentityIndex = 0,
     String lastIdentityId = '',
@@ -903,9 +1046,7 @@ class YkbBankSmartSyncService {
     if (identityNode == null) {
       throw StateError('身份树中找不到 ${bank.identityId}');
     }
-    final entries = _asList(
-      identityNode['children'],
-    ).where((e) => (e['identity_id']?.toString() ?? '0') != '0').toList();
+    final entries = _collectIdentityEntries(identityNode);
     final identityKeys = entries.map(_manifestEntryKey).toList();
     final currentIdentityListHash = _sha256(identityKeys.join('\n'));
 
@@ -937,11 +1078,14 @@ class YkbBankSmartSyncService {
       savedCursor = nextIdentityIndex;
     }
 
+    final requestBudget = manual
+        ? _manualMaxRequestsPerRun
+        : _maxRequestsPerRun;
     try {
       for (var index = nextIdentityIndex; index < entries.length; index++) {
         await SyncCancellation.checkpoint();
         final entry = entries[index];
-        if (_requestsUsed >= _maxRequestsPerRun) {
+        if (_requestsUsed >= requestBudget) {
           break;
         }
         await _jitter();
@@ -950,7 +1094,7 @@ class YkbBankSmartSyncService {
           'category': 'chapter',
           'type': 'all',
           'module_type': (entry['module_type'] ?? '1').toString(),
-          'am_pm': '',
+          'am_pm': (entry['am_pm'] ?? '').toString(),
           'search_where': '[]',
           'app_id': (entry['app_id'] ?? '40').toString(),
         });
@@ -1005,7 +1149,16 @@ class YkbBankSmartSyncService {
 
     // 同一章节可能被多个入口返回，按远端章节 ID 去重。
     final byId = <String, _RemoteChapter>{};
-    for (final leaf in scope == null ? leaves : _subjectLeaves(leaves, scope)) {
+    final filteredLeaves = scope != null && syncScope.chapterIds.isEmpty
+        ? _subjectLeaves(leaves, scope)
+        : _scopedLeaves(
+            leaves,
+            syncScope,
+            localSubjects,
+            localChapters,
+            chapterStates,
+          );
+    for (final leaf in filteredLeaves) {
       byId.putIfAbsent(leaf.id, () => leaf);
     }
     final unique = byId.values.toList()..sort((a, b) => a.id.compareTo(b.id));
@@ -1020,8 +1173,14 @@ class YkbBankSmartSyncService {
     final lastChapterId = prefs.getString('lastChapterId') ?? '';
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     const restrictedRetryMs = 7 * 24 * 60 * 60 * 1000;
+    final explicitChapterRetry = manual && syncScope.chapterIds.isNotEmpty;
     for (final leaf in unique) {
       final state = chapterStates[leaf.id];
+      final localExists = _chapterExistsLocally(
+        leaf,
+        localChapters,
+        chapterStates,
+      );
       if (state != null &&
           (state['remote_count'] as num?)?.toInt() == leaf.count &&
           (state['remote_updated_at']?.toString() ?? '') == leaf.updatedAt &&
@@ -1030,17 +1189,22 @@ class YkbBankSmartSyncService {
               state['match_method'] == 'restricted')) {
         final method = state['match_method']?.toString() ?? '';
         final lastSynced = (state['last_synced_at'] as num?)?.toInt() ?? 0;
-        // 无权限章节按周重试；期间不占用请求预算。
-        if (method != 'restricted' || nowMs - lastSynced < restrictedRetryMs) {
+        if (method == 'restricted') {
+          // 显式指定章节手动补拉时立即重试，否则按周重试。
+          if (!explicitChapterRetry && nowMs - lastSynced < restrictedRetryMs) {
+            continue;
+          }
+          pending.add(leaf);
           continue;
         }
-        pending.add(leaf);
-        continue;
+        if (localExists) {
+          continue;
+        }
       }
       if (state == null) {
         final sameId = localChapters[leaf.id];
         if (sameId != null && sameId.norm == leaf.norm) {
-          if (scope == null &&
+          if (syncScope.isWholeBank &&
               !bank.version.contains('+delta.') &&
               sameId.total == leaf.count &&
               !_updatedAfterBank(leaf.updatedAt, bankGeneratedAt)) {
@@ -1106,6 +1270,138 @@ class YkbBankSmartSyncService {
           ? '远端目录中找不到科目「${scope.name}」'
           : '远端存在多个同名科目「${scope.name}」',
     );
+  }
+
+  List<Map<String, dynamic>> _collectIdentityEntries(
+    Map<String, dynamic> root,
+  ) {
+    final entries = <Map<String, dynamic>>[];
+    final visited = <String>{};
+    void visit(Map<String, dynamic> node) {
+      final id = node['identity_id']?.toString() ?? '';
+      if (id.isNotEmpty && !visited.add(id)) return;
+      final children = _asList(
+        node['children'],
+      ).where((e) => (e['identity_id']?.toString() ?? '0') != '0').toList();
+      if (children.isEmpty) {
+        if (id.isNotEmpty &&
+            id != '0' &&
+            (node['category'] ?? 'chapter').toString() == 'chapter') {
+          entries.add(node);
+        }
+        return;
+      }
+      for (final child in children) {
+        visit(child);
+      }
+    }
+
+    visit(root);
+    return entries;
+  }
+
+  bool _chapterExistsLocally(
+    _RemoteChapter leaf,
+    Map<String, _LocalChapter> localChapters,
+    Map<String, Map<String, dynamic>> chapterStates,
+  ) {
+    final state = chapterStates[leaf.id];
+    final mappedLocalId = state?['local_chapter_id']?.toString() ?? '';
+    if (mappedLocalId.isNotEmpty && localChapters.containsKey(mappedLocalId)) {
+      return true;
+    }
+    final direct = localChapters[leaf.id];
+    if (direct != null && direct.norm == leaf.norm) return true;
+    return localChapters.values.any(
+      (c) =>
+          c.norm.isNotEmpty &&
+          c.norm == leaf.norm &&
+          (c.subjectId == leaf.subjectId || leaf.subjectId.isEmpty),
+    );
+  }
+
+  _LocalSubject? _resolveLocalSubjectForRemote(
+    _RemoteChapter rc,
+    Map<String, _LocalSubject> localSubjects,
+  ) {
+    final byId = localSubjects[rc.subjectId];
+    if (byId != null &&
+        (rc.subjectTitle.isEmpty ||
+            _normTitle(byId.name) == _normTitle(rc.subjectTitle))) {
+      return byId;
+    }
+    final normRemote = _normTitle(rc.subjectTitle);
+    if (normRemote.isEmpty) return byId;
+    final byName = localSubjects.values
+        .where((s) => _normTitle(s.name) == normRemote)
+        .toList();
+    return byName.length == 1 ? byName.first : null;
+  }
+
+  Iterable<_RemoteChapter> _scopedLeaves(
+    List<_RemoteChapter> leaves,
+    SmartSyncScope syncScope,
+    Map<String, _LocalSubject> localSubjects,
+    Map<String, _LocalChapter> localChapters,
+    Map<String, Map<String, dynamic>> chapterStates,
+  ) {
+    if (syncScope.isWholeBank) return leaves;
+    final selected = <_RemoteChapter>[];
+    final seen = <String>{};
+    void addLeaf(_RemoteChapter leaf) {
+      if (seen.add(leaf.id)) selected.add(leaf);
+    }
+
+    for (final sid in syncScope.subjectIds) {
+      final localSub = localSubjects[sid];
+      if (localSub != null) {
+        try {
+          for (final leaf in _subjectLeaves(leaves, localSub)) {
+            addLeaf(leaf);
+          }
+          continue;
+        } on StateError {
+          // 若本地旧科目改名或远端 ID 直接存在，兜底按 subjectId 精确匹配。
+        }
+      }
+      for (final leaf in leaves) {
+        if (leaf.subjectId == sid) addLeaf(leaf);
+      }
+    }
+
+    if (syncScope.chapterIds.isNotEmpty) {
+      final targetLocalChapters = [
+        for (final cid in syncScope.chapterIds)
+          if (localChapters[cid] != null) localChapters[cid]!,
+      ];
+      for (final leaf in leaves) {
+        if (syncScope.chapterIds.contains(leaf.id)) {
+          addLeaf(leaf);
+          continue;
+        }
+        final mappedId =
+            chapterStates[leaf.id]?['local_chapter_id']?.toString() ?? '';
+        if (mappedId.isNotEmpty && syncScope.chapterIds.contains(mappedId)) {
+          addLeaf(leaf);
+          continue;
+        }
+        final matchedLocal = targetLocalChapters.any(
+          (local) =>
+              local.norm.isNotEmpty &&
+              local.norm == leaf.norm &&
+              (local.subjectId == leaf.subjectId ||
+                  (localSubjects[local.subjectId] != null &&
+                      _normTitle(localSubjects[local.subjectId]!.name) ==
+                          _normTitle(leaf.subjectTitle))),
+        );
+        if (matchedLocal) addLeaf(leaf);
+      }
+    }
+
+    if (selected.isEmpty) {
+      throw StateError('远端目录中找不到所选学科或章节，请重新选择同步范围');
+    }
+    return selected;
   }
 
   int _priority(
@@ -1322,12 +1618,20 @@ class YkbBankSmartSyncService {
     for (var i = 0; i < existing.length; i += 400) {
       final slice = existing.sublist(i, min(i + 400, existing.length));
       final ph = List.filled(slice.length, '?').join(',');
-      final rows = await bankDb.rawQuery(
+      var rows = await bankDb.rawQuery(
         'SELECT chapter_id, COUNT(*) c FROM IdentityQuestion '
         'WHERE identity_id = ? AND question_id IN ($ph) '
         'GROUP BY chapter_id',
         [bankIdentityId, ...slice],
       );
+      if (rows.isEmpty) {
+        rows = await bankDb.rawQuery(
+          'SELECT chapter_id, COUNT(*) c FROM IdentityQuestion '
+          'WHERE question_id IN ($ph) '
+          'GROUP BY chapter_id',
+          slice,
+        );
+      }
       for (final row in rows) {
         final cid = row['chapter_id']?.toString() ?? '';
         if (cid.isEmpty) continue;
@@ -1441,10 +1745,42 @@ class YkbBankSmartSyncService {
     var extra = 0;
     try {
       await db.rawQuery('PRAGMA foreign_keys = ON');
+      final totalRelations =
+          Sqflite.firstIntValue(
+            await db.rawQuery('SELECT COUNT(*) FROM IdentityQuestion'),
+          ) ??
+          0;
+      final rootRelations =
+          Sqflite.firstIntValue(
+            await db.rawQuery(
+              'SELECT COUNT(*) FROM IdentityQuestion WHERE identity_id = ?',
+              [bankIdentityId],
+            ),
+          ) ??
+          0;
+      final usesFlattenedRoot = totalRelations == 0 || rootRelations > 0;
+      final existingIdentities = {
+        for (final row in await db.query('Identity', columns: ['id']))
+          row['id'].toString(),
+      };
       for (final item in items) {
         final m = item.mapping;
         await SyncCancellation.checkpoint();
         await db.transaction((tx) async {
+          var targetIdentityId = bankIdentityId;
+          if (!usesFlattenedRoot && item.rc.identityId.isNotEmpty) {
+            targetIdentityId = item.rc.identityId;
+            if (!existingIdentities.contains(targetIdentityId)) {
+              await tx.insert('Identity', {
+                'id': targetIdentityId,
+                'parent_id': existingIdentities.contains(bankIdentityId)
+                    ? bankIdentityId
+                    : '-1',
+                'name': targetIdentityId,
+              }, conflictAlgorithm: ConflictAlgorithm.ignore);
+              existingIdentities.add(targetIdentityId);
+            }
+          }
           if (m.isNewSubject) {
             await tx.insert('Subject', {
               'id': m.localSubjectId,
@@ -1458,12 +1794,12 @@ class YkbBankSmartSyncService {
             }, conflictAlgorithm: ConflictAlgorithm.ignore);
           }
           await tx.insert('IdentitySubject', {
-            'identity_id': bankIdentityId,
+            'identity_id': targetIdentityId,
             'subject_id': m.localSubjectId,
             'total': 0,
           }, conflictAlgorithm: ConflictAlgorithm.ignore);
           await tx.insert('IdentityChapter', {
-            'identity_id': bankIdentityId,
+            'identity_id': targetIdentityId,
             'subject_id': m.localSubjectId,
             'chapter_id': m.localChapterId,
             'total': 0,
@@ -1481,9 +1817,10 @@ class YkbBankSmartSyncService {
             final questions = item.questions.sublist(offset, end);
             final chapterId = m.localChapterId;
             final subjectId = m.localSubjectId;
+            final identityForRow = targetIdentityId;
             final rows = await Isolate.run(
               () => questions.map((q) {
-                final row = YkbBankSyncService.questionRow(q, bankIdentityId, {
+                final row = YkbBankSyncService.questionRow(q, identityForRow, {
                   'id': chapterId,
                   'parentId': subjectId,
                 });
@@ -1532,7 +1869,7 @@ class YkbBankSmartSyncService {
               }
               for (final row in rows) {
                 batch.insert('IdentityQuestion', {
-                  'identity_id': bankIdentityId,
+                  'identity_id': targetIdentityId,
                   'subject_id': subjectId,
                   'chapter_id': chapterId,
                   'question_id': row['id'],
@@ -1548,7 +1885,7 @@ class YkbBankSmartSyncService {
               Sqflite.firstIntValue(
                 await tx.rawQuery(
                   'SELECT COUNT(*) FROM IdentityQuestion WHERE identity_id=? AND chapter_id=?',
-                  [bankIdentityId, m.localChapterId],
+                  [targetIdentityId, m.localChapterId],
                 ),
               ) ??
               0;
@@ -1558,15 +1895,15 @@ class YkbBankSmartSyncService {
             'IdentityChapter',
             {'total': count},
             where: 'identity_id=? AND subject_id=? AND chapter_id=?',
-            whereArgs: [bankIdentityId, m.localSubjectId, m.localChapterId],
+            whereArgs: [targetIdentityId, m.localSubjectId, m.localChapterId],
           );
           await tx.rawUpdate(
             'UPDATE IdentitySubject SET total=(SELECT COUNT(*) FROM IdentityQuestion '
             'WHERE identity_id=? AND subject_id=?) WHERE identity_id=? AND subject_id=?',
             [
-              bankIdentityId,
+              targetIdentityId,
               m.localSubjectId,
-              bankIdentityId,
+              targetIdentityId,
               m.localSubjectId,
             ],
           );
@@ -1650,13 +1987,24 @@ class YkbBankSmartSyncService {
     Database bankDb,
     String bankIdentityId,
   ) async {
-    final rows = await bankDb.rawQuery(
+    var rows = await bankDb.rawQuery(
       'SELECT c.id AS id, c.name AS name, '
       'ic.subject_id AS subject_id, ic.total AS total '
       'FROM Chapter c LEFT JOIN IdentityChapter ic '
       'ON ic.chapter_id = c.id AND ic.identity_id = ?',
       [bankIdentityId],
     );
+    final hasMatchedSubject = rows.any(
+      (row) => (row['subject_id']?.toString() ?? '').isNotEmpty,
+    );
+    if (!hasMatchedSubject) {
+      rows = await bankDb.rawQuery(
+        'SELECT c.id AS id, c.name AS name, '
+        'ic.subject_id AS subject_id, ic.total AS total '
+        'FROM Chapter c LEFT JOIN IdentityChapter ic '
+        'ON ic.chapter_id = c.id',
+      );
+    }
     final map = <String, _LocalChapter>{};
     for (final row in rows) {
       final id = row['id']?.toString() ?? '';

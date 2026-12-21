@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 
+import '../models/bank_catalog_selection.dart';
 import '../models/bank_progress.dart';
 import '../models/bank_creation_report.dart';
+import '../widgets/bank_chapter_picker_dialog.dart';
 import '../widgets/bank_creation_dialogs.dart';
 import '../widgets/bank_identity_tree.dart';
 import '../services/bank_creation_service.dart';
@@ -20,6 +22,7 @@ class _BankCreationPageState extends State<BankCreationPage> {
   late final _service = widget.service ?? BankCreationService();
   late Future<List<BankIdentityNode>> _identities;
   final _selected = <String>{};
+  final _chapterFilters = <String, BankCreationChapterFilter>{};
   final _hasSelection = ValueNotifier<bool>(false);
   BankTaskCancellation? _cancellation;
   BankProgress? _progress;
@@ -54,6 +57,26 @@ class _BankCreationPageState extends State<BankCreationPage> {
         BankCreationReportDialog(report: _report!, terminated: _terminated),
   );
 
+  Future<void> _pickChapters(BankIdentityNode node) async {
+    if (_busy || _confirming) return;
+    final filter = await showBankCreationChapterPickerDialog(
+      context,
+      identityName: node.name,
+      loadCatalog: () => _service.fetchCatalog(node),
+      initialFilter: _chapterFilters[node.id],
+    );
+    if (filter == null || !mounted) return;
+    setState(() {
+      if (filter.isPartial) {
+        _chapterFilters[node.id] = filter;
+      } else {
+        _chapterFilters.remove(node.id);
+      }
+      _selected.add(node.id);
+      _hasSelection.value = _selected.isNotEmpty;
+    });
+  }
+
   Future<void> _create(List<BankIdentityNode> nodes) async {
     if (_busy || _confirming) return;
     final roots = nodes.expand((n) => n.selectedRoots(_selected)).toList();
@@ -87,6 +110,7 @@ class _BankCreationPageState extends State<BankCreationPage> {
             cancellation: cancellation,
             report: report,
             onError: _onError,
+            chapterFilter: _chapterFilters[root.id],
             onProgress: (progress) {
               if (mounted) setState(() => _progress = progress);
             },
@@ -170,8 +194,13 @@ class _BankCreationPageState extends State<BankCreationPage> {
                       nodes: snapshot.data!,
                       selected: _selected,
                       enabled: !_busy && !_confirming,
+                      filterBadges: {
+                        for (final entry in _chapterFilters.entries)
+                          entry.key: entry.value.badgeText,
+                      },
+                      onPickChapters: _pickChapters,
                       header: Text(
-                        '选择学科后，抓取全部课程与章节并保存为独立题库。选择上级学科会包含下级；重复选择只制作一次。',
+                        '选择考试或学科保存为独立题库；点击右侧筛选图标可细分到具体学科与章节，创建后也支持按学科/章节增量同步。',
                         style: Theme.of(context).textTheme.bodyMedium,
                       ),
                       onChanged: (selection) {

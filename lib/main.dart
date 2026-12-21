@@ -18,6 +18,7 @@ import 'db/durable_sync_queue.dart';
 import 'repositories/question_bank_repository.dart';
 import 'widgets/reading_layout.dart';
 import 'services/auth_service.dart';
+import 'services/cli_runner.dart';
 import 'services/cloud_sync_service.dart';
 import 'services/note_service.dart';
 import 'services/ykb_pull_service.dart';
@@ -66,11 +67,10 @@ Future<void> _loadWindowsFonts() async {
   }
 }
 
-Future main() async {
+Future main(List<String> args) async {
   final swStartup = Stopwatch()..start();
   // Use sqflite on MacOS/iOS/Android.
   WidgetsFlutterBinding.ensureInitialized();
-  await _loadWindowsFonts();
   if (kIsWeb) {
     // Use web implementation on the web.
     databaseFactory = databaseFactoryFfiWeb;
@@ -82,6 +82,14 @@ Future main() async {
     }
   }
 
+  await initSettings();
+  if (!kIsWeb && args.contains('--cli')) {
+    final code = await YibubangCliRunner.run(args);
+    exit(code);
+  }
+
+  await _loadWindowsFonts();
+
   // 设置系统UI样式，透明小白条背景（沉浸式）
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   SystemChrome.setSystemUIOverlayStyle(
@@ -92,7 +100,6 @@ Future main() async {
     ),
   );
 
-  await initSettings();
   await ReadingLayoutController.instance.load();
   await ShortcutConfig.load();
   await QuestionWheelSettings.instance.load();

@@ -9,6 +9,7 @@ import 'ykb_bank_smart_sync_service.dart';
 import 'ykb_bank_sync_service.dart';
 import 'ykb_pull_service.dart';
 import '../models/bank_progress.dart';
+import '../widgets/bank_chapter_picker_dialog.dart';
 import '../widgets/bank_progress_view.dart';
 
 enum CourseSyncAction {
@@ -74,39 +75,23 @@ class CourseSyncActions extends ChangeNotifier {
       }
       if (action == CourseSyncAction.smart) {
         final service = YkbBankSmartSyncService.instance;
-        final options = await service.subjectOptions(bank);
+        final catalog = await service.localCatalog(bank);
         if (!context.mounted) return;
-        final current = service.subjectScope(prefs, bank.bankId);
-        if (options.isNotEmpty || current != null) {
-          final scope = await showDialog<String>(
-            context: context,
-            builder: (context) => SimpleDialog(
-              title: Text('${bank.name} · 智能同步范围'),
-              children: [
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(24, 0, 24, 10),
-                  child: Text('范围保存在本机，手动和自动智能同步都会使用。'),
-                ),
-                for (final option in [(id: '', name: '整个题库'), ...options])
-                  SimpleDialogOption(
-                    onPressed: () => Navigator.of(context).pop(option.id),
-                    child: Row(
-                      children: [
-                        Expanded(child: Text(option.name)),
-                        if ((current ?? '') == option.id)
-                          const Icon(Icons.check, size: 20),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
+        final currentScope = service.syncScope(prefs, bank.bankId);
+        if (catalog.isNotEmpty ||
+            !currentScope.isWholeBank ||
+            bank.identityId.isNotEmpty) {
+          final scope = await showSmartSyncScopeDialog(
+            context,
+            bankName: bank.name,
+            initialCatalog: catalog,
+            initialScope: currentScope,
+            onLoadRemoteCatalog: bank.identityId.isNotEmpty
+                ? () => service.fetchRemoteCatalog(bank)
+                : null,
           );
           if (scope == null || !context.mounted) return;
-          await service.setSubjectScope(
-            prefs,
-            bank.bankId,
-            scope.isEmpty ? null : scope,
-          );
+          await service.setSyncScope(prefs, bank.bankId, scope);
           if (!context.mounted) return;
         }
       }
@@ -165,7 +150,7 @@ class CourseSyncActions extends ChangeNotifier {
           final result = await YkbBankSmartSyncService.instance.run(
             bank: bank,
             manual: true,
-            maxChapters: 16,
+            maxChapters: 40,
             onProgress: (value) => progress.value = value,
           );
           message = result.summary;

@@ -6,11 +6,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../common/request.dart';
+import '../models/bank_catalog_selection.dart';
 import '../models/bank_progress.dart';
 import '../models/bank_creation_report.dart';
 import '../models/question_bank.dart';
 import '../repositories/question_bank_repository.dart';
 import 'question_bank_file_service.dart';
+import 'ykb_bank_smart_sync_service.dart';
 import 'ykb_bank_sync_service.dart';
 
 typedef BankApiRequest =
@@ -83,6 +85,116 @@ class BankCreationService {
     return BankIdentityNode.parse(response['data']);
   }
 
+  /// 仅拉取指定身份节点下的「学科 → 章节」目录树，供用户在创建前精细勾选。
+  Future<List<BankCatalogSubject>> fetchCatalog(
+    BankIdentityNode root, {
+    SyncPacing pacing = const SyncPacing(),
+    BankTaskCancellation? cancellation,
+  }) async {
+    final entries = <BankIdentityNode>[];
+    final visited = <String>{};
+    void collect(BankIdentityNode node) {
+      if (!visited.add(node.id)) throw const FormatException('学科包含重复节点');
+      if (node.children.isEmpty) {
+        if ((node.data['category'] ?? 'chapter') == 'chapter') {
+          entries.add(node);
+        }
+      } else {
+        for (final child in node.children) {
+          collect(child);
+        }
+      }
+    }
+
+    collect(root);
+    if (entries.isEmpty) throw StateError('所选学科没有可用章节');
+
+    final subjects = <BankCatalogSubject>[];
+    for (final entry in entries) {
+      cancellation?.check();
+      await pacing.requestDelay();
+      final response = await request('/allquestion/question/chapter', {
+        'identity_id': entry.id,
+        'category': 'chapter',
+        'type': 'all',
+        'search_where': '[]',
+        'module_type': (entry.data['module_type'] ?? '1').toString(),
+        'app_id': (entry.data['app_id'] ?? '40').toString(),
+        'am_pm': (entry.data['am_pm'] ?? '').toString(),
+      }).timeout(const Duration(seconds: 30));
+      cancellation?.check();
+      if (response['code']?.toString() != '200') {
+        throw _BankCreationRequestError(
+          response['code']?.toString() ?? '',
+          response['message']?.toString() ??
+              response['msg']?.toString() ??
+              '课程目录获取失败',
+        );
+      }
+      final nodes = response['data'];
+      if (nodes is! List) throw const FormatException('课程目录格式无效');
+      for (final raw in nodes.whereType<Map>()) {
+        final subject = Map<String, dynamic>.from(raw);
+        final subjectId = (subject['chapter_id'] ?? subject['id'] ?? '')
+            .toString();
+        if (subjectId.isEmpty) continue;
+        final subjectTitle = subject['title']?.toString() ?? subjectId;
+        final entryChapters = <BankCatalogChapter>[];
+        void collectChapter(
+          Map<String, dynamic> node,
+          List<String> ancestors,
+        ) {
+          final id = (node['chapter_id'] ?? node['id'] ?? '').toString();
+          final title = node['title']?.toString() ?? id;
+          final children = node['children'];
+          if (children is List && children.isNotEmpty) {
+            for (final child in children.whereType<Map>()) {
+              collectChapter(Map<String, dynamic>.from(child), [
+                ...ancestors,
+                title,
+              ]);
+            }
+          } else if (id.isNotEmpty) {
+            entryChapters.add(
+              BankCatalogChapter(
+                id: id,
+                title: [...ancestors, title].join(' · '),
+                subjectId: subjectId,
+                subjectTitle: subjectTitle,
+                entryId: entry.id,
+                entryName: entry.name,
+                count: int.tryParse('${node['count'] ?? ''}'),
+                existsLocally: false,
+              ),
+            );
+          }
+        }
+
+        final children = subject['children'];
+        if (children is List && children.isNotEmpty) {
+          for (final child in children.whereType<Map>()) {
+            collectChapter(Map<String, dynamic>.from(child), []);
+          }
+        } else {
+          collectChapter(subject, []);
+        }
+        if (entryChapters.isNotEmpty) {
+          subjects.add(
+            BankCatalogSubject(
+              id: subjectId,
+              title: subjectTitle,
+              entryId: entry.id,
+              entryName: entry.name,
+              chapters: entryChapters,
+            ),
+          );
+        }
+      }
+    }
+    if (subjects.isEmpty) throw StateError('所选学科下没有可勾选的章节');
+    return subjects;
+  }
+
   /// Builds a single-subject artifact in staging. Errors require an explicit
   /// interactive choice to skip; sync/rebuild callers remain strict.
   Future<File> build({
@@ -96,6 +208,8 @@ class BankCreationService {
     SyncPacing pacing = const SyncPacing(),
     BankCreationErrorHandler? onError,
     BankCreationReport? report,
+    BankCreationChapterFilter? chapterFilter,
+    Duration rateLimitCooldown = const Duration(seconds: 10),
   }) async {
     final run = report ?? BankCreationReport();
     if (!RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(bankId)) {
@@ -214,6 +328,15 @@ class BankCreationService {
         cancellation?.check();
       }
     }
+    if (chapterFilter != null && chapterFilter.selectedCount > 0) {
+      chapters.retainWhere(
+        (c) =>
+            chapterFilter.selectedChapterKeys.contains(
+              '${c.entry.id}:${c.id}',
+            ) ||
+            chapterFilter.selectedChapterIds.contains(c.id),
+      );
+    }
     if (chapters.isEmpty) throw StateError('没有可用章节，未保存题库');
     final totalQuestions = chapters.every((c) => c.count != null)
         ? chapters.fold<int>(0, (sum, c) => sum + c.count!)
@@ -256,7 +379,27 @@ class BankCreationService {
             chapter.entry.data,
             chapter.id,
           ).timeout(const Duration(seconds: 45));
-          if (!result.isOk && !result.isRestricted && result.code != '309') {
+          if (result.code == '309' && rateLimitCooldown > Duration.zero) {
+            onProgress?.call(
+              BankProgress(
+                stage: '触发限流(309)，冷却后重试',
+                chapter: '${chapter.entry.name} · ${chapter.title}',
+                completed: i,
+                total: chapters.length,
+                questions: fetchedQuestions,
+                expectedQuestions: totalQuestions,
+              ),
+            );
+            cancellation?.check();
+            await Future<void>.delayed(rateLimitCooldown);
+            cancellation?.check();
+            result = await fetchChapter(
+              chapter.entry.data,
+              chapter.id,
+            ).timeout(const Duration(seconds: 45));
+          } else if (!result.isOk &&
+              !result.isRestricted &&
+              result.code != '309') {
             onProgress?.call(
               BankProgress(
                 stage: '章节请求失败，正在重试',
@@ -284,9 +427,40 @@ class BankCreationService {
           await SyncCancellation.checkpoint();
           final questions = result.questions!;
           if (chapter.count != null && questions.length != chapter.count) {
-            throw StateError(
+            final mismatchError = StateError(
               '${chapter.title}题量不完整：${questions.length}/${chapter.count}',
             );
+            if (questions.isEmpty || onError == null) {
+              throw mismatchError;
+            }
+            final action = await run.handle(
+              BankCreationIssue(
+                bankName: name,
+                stage: '章节',
+                item:
+                    '${chapter.entry.name} · ${chapter.subjectName} · ${chapter.title}',
+                message: mismatchError.message,
+                canKeepPartial: true,
+              ),
+              mismatchError,
+              onError,
+            );
+            cancellation?.check();
+            if (action != BankCreationErrorAction.keepPartial &&
+                action != BankCreationErrorAction.keepAllPartial) {
+              onProgress?.call(
+                BankProgress(
+                  stage: '抓取题目',
+                  chapter: '${chapter.entry.name} · ${chapter.title}',
+                  completed: i + 1,
+                  total: chapters.length,
+                  questions: fetchedQuestions,
+                  expectedQuestions: totalQuestions,
+                ),
+              );
+              await pacing.chapterDelay();
+              continue;
+            }
           }
           await db.transaction((txn) async {
             await txn.insert('Subject', {
@@ -346,6 +520,8 @@ class BankCreationService {
         } on SyncCancelled {
           rethrow;
         } on BankTaskCancelled {
+          rethrow;
+        } on BankCreationTerminated {
           rethrow;
         } catch (error) {
           await run.handle(
@@ -413,23 +589,31 @@ class BankCreationService {
     BankTaskCancellation? cancellation,
     BankCreationErrorHandler? onError,
     BankCreationReport? report,
+    BankCreationChapterFilter? chapterFilter,
+    String? customName,
   }) async {
     final run = report ?? BankCreationReport();
     final prefs = await SharedPreferences.getInstance();
     if (!(prefs.getBool('loggedin') ?? false)) throw StateError('请先登录医考帮');
     final directory = await Directory.systemTemp.createTemp('bank-create-');
     final id = 'custom_${root.id}_${DateTime.now().microsecondsSinceEpoch}';
+    final bankName =
+        customName ??
+        (chapterFilter != null && chapterFilter.isPartial
+            ? chapterFilter.suggestedBankName(root.name)
+            : root.name);
     try {
       final file = await build(
         root: root,
         bankId: id,
-        name: root.name,
+        name: bankName,
         version: '1.0.0',
         directory: directory,
         onProgress: onProgress,
         cancellation: cancellation,
         onError: onError,
         report: run,
+        chapterFilter: chapterFilter,
         pacing: SyncPacing(
           jitterEnabled: prefs.getBool('sync_ykb_jitter_enabled') ?? false,
         ),
@@ -441,6 +625,13 @@ class BankCreationService {
         expectedBankId: id,
         updateEnabled: false,
       );
+      if (chapterFilter != null && chapterFilter.isPartial) {
+        await YkbBankSmartSyncService.instance.setSyncScope(
+          prefs,
+          installed.bankId,
+          chapterFilter.toSmartSyncScope(),
+        );
+      }
       run.savedBanks.add(installed);
       onProgress?.call(
         BankProgress(
